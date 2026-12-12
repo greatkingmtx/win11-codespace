@@ -1,0 +1,141 @@
+name: windows10-desktop
+
+# Windows 10 VM on a free public-repo runner (4 vCPU / 16GB / ~113GB free disk).
+# Remote: Tailscale + Windows App (RDP). Backup: auto, chunked (<=1.9GB), to Releases.
+#
+# REQUIRED secrets (Settings > Secrets and variables > Actions):
+#   TS_AUTH_KEY   Tailscale auth key (from login.tailscale.com/admin/settings/keys)
+#   WIN_PASSWORD  password for the Windows user "user"
+#   BACKUP_TOKEN  fine-grained PAT, Contents read/write on THIS repo
+#
+# WARNING: using Actions as a personal desktop violates GitHub's Terms for
+# Additional Products and Features ("Use as a remote desktop ... is not allowed").
+# Documented outcome: job termination, Actions disabled, account suspension.
+# Use a separate account, never your main one.
+
+on:
+  workflow_dispatch:
+    inputs:
+      restore_tag:
+        description: "Backup release tag to restore (empty = fresh install)"
+        required: false
+        default: ""
+      disk_size:
+        description: "VM disk size"
+        required: false
+        default: "60G"
+
+jobs:
+  windows:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      STORAGE_DIR: ${{ github.workspace }}/storage
+      SHARED_DIR: ${{ github.workspace }}/shared
+      WIN_VERSION: "10"
+      DISK_SIZE: ${{ github.event.inputs.disk_size }}
+      RAM_SIZE: "10G"
+      CPU_CORES: "3"
+      WIN_USERNAME: user
+      WIN_PASSWORD: ${{ secrets.WIN_PASSWORD }}
+      BACKUP_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Record job start time
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Enable KVM and tun
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+          sudo mkdir -p /dev/net
+          [ -c /dev/net/tun ] || sudo mknod /dev/net/tun c 10 200
+          sudo chmod 666 /dev/net/tun
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          sudo docker image prune -af || true
+          df -h /
+
+      - name: Install tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq zstd
+
+      - name: Prepare storage (restore or fresh)
+        run: |
+          mkdir -p storage shared
+          TAG="${{ github.event.inputs.restore_tag }}"
+          if [ -n "$TAG" ]; then
+            echo "Restoring backup $TAG"
+            gh release download "$TAG" -R "$BACKUP_REPO" -p SHA256SUMS --clobber
+            mapfile -t parts < <(awk '{print $2}' SHA256SUMS | sort)
+            for p in "${parts[@]}"; do
+              gh release download "$TAG" -R "$BACKUP_REPO" -p "$p" --clobber
+              grep "  $p\$" SHA256SUMS | sha256sum -c -
+            done
+            cat "${parts[@]}" | zstd -dc | tar --sparse -xpf - -C storage
+            rm -f "${parts[@]}" SHA256SUMS
+          else
+            echo "Fresh Windows install"
+          fi
+          echo "$DISK_SIZE" > storage/.disk_size
+          df -h /
+
+      - name: Start Windows
+        run: |
+          docker compose up -d
+          echo "Waiting for the web viewer (port 8006)..."
+          for i in $(seq 1 120); do
+            curl -fsS -o /dev/null http://127.0.0.1:8006/ && { echo "viewer up after $((i*10))s"; break; }
+            sleep 10
+          done
+          docker logs windows 2>&1 | tail -20
+
+      - name: Join Tailscale network
+        run: |
+          curl -fsSL https://tailscale.com/install.sh | sh
+          sudo mkdir -p /var/lib/tailscale
+          sudo nohup tailscaled --state=/var/lib/tailscale/tailscaled.state >/tmp/tailscaled.log 2>&1 &
+          sleep 5
+          sudo tailscale up --hostname=win10-actions --authkey="${{ secrets.TS_AUTH_KEY }}" --accept-routes=false
+          tailscale ip -4
+          echo "RDP via Windows App -> win10-actions:3389"
+          echo "Device list: https://login.tailscale.com/admin/machines"
+
+      - name: Auto backup before the 6h cap
+        run: |
+          # Start the first backup at minute ~295 of the job, leaving ~55 min
+          # for stop + compress + upload before GitHub's 6h hard cap.
+          NOW=$(date +%s)
+          TARGET=$((JOB_START + 295*60))
+          SLEEP=$((TARGET - NOW))
+          [ "$SLEEP" -lt 60 ] && SLEEP=60
+          echo "First backup in $((SLEEP/60)) min"
+          while true; do
+            sleep "$SLEEP"
+            TAG="win-$(date -u +%Y%m%d-%H%M%S)"
+            echo "Backup $TAG"
+            docker compose stop -t 120
+            gh release create "$TAG" -R "$BACKUP_REPO" --title "$TAG" --notes "auto backup" || true
+            WORK="$(mktemp -d)"
+            export WORK
+            tar --sparse --exclude='*.iso' -cpf - -C storage . \
+              | zstd -T0 -3 \
+              | split -b 1900M -d -a 3 --filter='
+                  part="$WORK/$FILE"; cat > "$part"
+                  ( cd "$WORK" && sha256sum "$FILE" >> SHA256SUMS )
+                  for i in 1 2 3 4 5; do
+                    gh release upload "$TAG" "$part" -R "$BACKUP_REPO" --clobber && break
+                    [ "$i" = 5 ] && exit 1
+                    sleep 15
+                  done
+                  rm -f "$part"' - win.tar.zst.part
+            gh release upload "$TAG" "$WORK/SHA256SUMS" -R "$BACKUP_REPO" --clobber || true
+            rm -rf "$WORK"
+            docker compose start
+            SLEEP=3600
+          done

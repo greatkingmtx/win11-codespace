@@ -117,6 +117,29 @@ jobs:
           sleep 5
           sudo tailscale up --hostname=win10-actions --authkey="${{ secrets.TS_AUTH_KEY }}" --accept-routes=false || echo "Tailscale unavailable, web tunnel is the fallback"
 
+      - name: Web access via SSH tunnel (no account, no VPN)
+        run: |
+          # noVNC viewer listens on 8006 INSIDE the runner only.
+          # localhost.run gives a public https URL over plain SSH: no signup, no card.
+          nohup ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=60 -R 80:localhost:8006 nokey@localhost.run > /tmp/tunnel.log 2>&1 &
+          echo "Waiting for the public URL..."
+          URL=""
+          for i in $(seq 1 30); do
+            URL=$(grep -oE 'https://[a-z0-9-]+\.(lhr\.life|localhost\.run)' /tmp/tunnel.log | head -1)
+            [ -n "$URL" ] && break
+            sleep 10
+          done
+          if [ -n "$URL" ]; then
+            echo "=================================================="
+            echo "WEB URL (works without VPN): $URL"
+            echo "Windows login: Matin / your WIN_PASSWORD"
+            echo "=================================================="
+          else
+            echo "SSH tunnel failed to start:"; tail -20 /tmp/tunnel.log || true
+          fi
+          while true; do sleep 300; grep -oE 'https://[a-z0-9-]+\.(lhr\.life|localhost\.run)' /tmp/tunnel.log | tail -1; done &
+          sleep 5
+
       - name: Auto backup before the 6h cap
         run: |
           # Start the first backup at minute ~290 of the job, leaving ~60 min

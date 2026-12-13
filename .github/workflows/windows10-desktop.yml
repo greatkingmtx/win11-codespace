@@ -1,36 +1,44 @@
-name: windows10-desktop
+name: windows11-desktop
 
-# Windows 10 VM on a free public-repo runner (4 vCPU / 16GB / ~113GB free disk).
-# Remote: Tailscale + Windows App (RDP). Backup: auto, chunked (<=1.9GB), to Releases.
+# Real Windows 11 Pro (QEMU + KVM in Docker) on a free public-repo runner:
+# 4 vCPU / 16 GB RAM / 14 GB SSD documented, ~113 GB free after cleanup.
+# Remote: Tailscale RDP, cloudflared web viewer, RustDesk inside the guest.
+# Backup: automatic, chunked (<=1.9 GB), stored as GitHub Releases.
 #
 # REQUIRED secrets (Settings > Secrets and variables > Actions):
-#   TS_AUTH_KEY   Tailscale auth key (from login.tailscale.com/admin/settings/keys)
-#   WIN_PASSWORD  password for the Windows user "user"
-#   BACKUP_TOKEN  fine-grained PAT, Contents read/write on THIS repo
+#   WIN_PASSWORD    Windows password for the user "Matin"
+#   TS_AUTH_KEY     Tailscale auth key (must be REUSABLE)
+#   BACKUP_TOKEN    fine-grained PAT with Contents: read/write on THIS repo
+# OPTIONAL:
+#   CF_TUNNEL_TOKEN cloudflared named-tunnel token (stable https domain)
 #
 # WARNING: using Actions as a personal desktop violates GitHub's Terms for
-# Additional Products and Features ("Use as a remote desktop ... is not allowed").
-# Documented outcome: job termination, Actions disabled, account suspension.
-# Use a separate account, never your main one.
+# Additional Products and Features. Documented outcome: job termination,
+# Actions disabled, account suspension. Use a separate account.
 
 on:
   workflow_dispatch:
     inputs:
       restore_tag:
-        description: "Backup release tag to restore (empty = fresh install)"
+        description: "Backup release tag to restore (empty = newest, or fresh if none)"
         required: false
         default: ""
       disk_size:
         description: "VM disk size"
         required: false
-        default: "60G"
+        default: "64G"
       backup_minutes:
-        description: "Minutes after start before the first backup (default 290)"
+        description: "Minutes after start when the backup begins"
         required: false
-        default: "290"
+        default: "240"
   schedule:
-    # Re-run every 6 hours: restores the latest backup and brings Windows back up.
+    # Every 6 hours: restore the newest backup and bring Windows back up.
     - cron: "17 */6 * * *"
+
+# Only one Windows VM at a time; a new run cancels the old one.
+concurrency:
+  group: windows-desktop
+  cancel-in-progress: true
 
 jobs:
   windows:
@@ -39,14 +47,14 @@ jobs:
     env:
       STORAGE_DIR: ${{ github.workspace }}/storage
       SHARED_DIR: ${{ github.workspace }}/shared
-      WIN_VERSION: "10"
-      DISK_SIZE: ${{ github.event.inputs.disk_size }}
-      RAM_SIZE: "10G"
-      CPU_CORES: "3"
+      WIN_VERSION: "11"
+      DISK_SIZE: ${{ github.event.inputs.disk_size || '64G' }}
+      RAM_SIZE: "12G"
+      CPU_CORES: "4"
       WIN_USERNAME: Matin
       WIN_PASSWORD: ${{ secrets.WIN_PASSWORD }}
       BACKUP_REPO: ${{ github.repository }}
-      BACKUP_MINUTES: ${{ github.event.inputs.backup_minutes }}
+      BACKUP_MINUTES: ${{ github.event.inputs.backup_minutes || '240' }}
       GH_TOKEN: ${{ secrets.BACKUP_TOKEN }}
     steps:
       - uses: actions/checkout@v4
@@ -71,42 +79,80 @@ jobs:
           df -h /
 
       - name: Install tools
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq zstd
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd curl unzip netcat-openbsd
+
+      - name: Install cloudflared
+        run: |
+          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /usr/local/bin/cloudflared
+          chmod +x /usr/local/bin/cloudflared
+          cloudflared --version
 
       - name: Prepare storage (restore or fresh)
         run: |
           mkdir -p storage shared
           TAG="${{ github.event.inputs.restore_tag }}"
-          if [ -z "$TAG" ] && [ "${{ github.event_name }}" = "schedule" ]; then
-            # On the 6-hourly schedule, always continue from the newest backup.
+          if [ -z "$TAG" ]; then
             TAG="$(gh release list -R "$BACKUP_REPO" --limit 200 --json tagName -q '.[].tagName' | grep '^win-' | sort -r | head -1 || true)"
-            echo "Scheduled run: newest backup is $TAG"
+            echo "Newest backup: ${TAG:-none}"
           fi
-          if [ -n "$TAG" ]; then
-            echo "Restoring backup $TAG"
-            gh release download "$TAG" -R "$BACKUP_REPO" -p SHA256SUMS --clobber
-            mapfile -t parts < <(awk '{print $2}' SHA256SUMS | sort)
-            for p in "${parts[@]}"; do
-              gh release download "$TAG" -R "$BACKUP_REPO" -p "$p" --clobber
-              grep "  $p\$" SHA256SUMS | sha256sum -c -
-            done
-            cat "${parts[@]}" | zstd -dc | tar --sparse -xpf - -C storage
-            rm -f "${parts[@]}" SHA256SUMS
-          else
-            echo "Fresh Windows install"
+          restored=0
+          # Try the newest releases first: an empty/partial release must not
+          # cost the older complete backup.
+          for CAND in $TAG $(gh release list -R "$BACKUP_REPO" --limit 10 --json tagName -q '.[].tagName' | grep '^win-' | sort -r); do
+            [ "$restored" = 1 ] && break
+            echo "Trying $CAND"
+            if gh release download "$CAND" -R "$BACKUP_REPO" -p SHA256SUMS --clobber 2>/dev/null; then
+              mapfile -t parts < <(awk '{print $2}' SHA256SUMS | sort)
+              if [ "${#parts[@]}" -gt 0 ] && gh release download "$CAND" -R "$BACKUP_REPO" -p "${parts[0]}" --clobber 2>/dev/null; then
+                echo "Restoring backup $CAND"
+                grep "  ${parts[0]}$" SHA256SUMS | sha256sum -c - || { echo "CHECKSUM FAILED: ${parts[0]}"; exit 1; }
+                for p in "${parts[@]:1}"; do
+                  gh release download "$CAND" -R "$BACKUP_REPO" -p "$p" --clobber
+                  grep "  $p$" SHA256SUMS | sha256sum -c - || { echo "CHECKSUM FAILED: $p"; exit 1; }
+                done
+                cat "${parts[@]}" | zstd -dc | tar --sparse -xpf - -C storage
+                rm -f "${parts[@]}" SHA256SUMS
+                restored=1
+              fi
+            fi
+            [ "$restored" = 0 ] && { echo "$CAND is empty or broken, trying the next one"; rm -f SHA256SUMS; }
+          done
+          if [ "$restored" = 0 ]; then
+            echo "No usable backup, fresh Windows install"
           fi
           echo "$DISK_SIZE" > storage/.disk_size
           df -h /
 
       - name: Start Windows
         run: |
+          # RustDesk permanent password, read by oem/install.bat at install time.
+          printf '%s' "$WIN_PASSWORD" > oem/rustdesk-password.txt
           docker compose up -d
-          echo "Waiting for the web viewer (port 8006)..."
-          for i in $(seq 1 120); do
+          echo "Waiting for the web viewer (8006)..."
+          for i in $(seq 1 60); do
             curl -fsS -o /dev/null http://127.0.0.1:8006/ && { echo "viewer up after $((i*10))s"; break; }
             sleep 10
           done
           docker logs windows 2>&1 | tail -20
+
+      - name: Wait until Windows is actually up (RDP listening)
+        timeout-minutes: 90
+        run: |
+          # 8006 answering only means the viewer is up: dockur downloads and
+          # installs in the background. RDP on 3389 means Windows really booted.
+          echo "Waiting for RDP (3389)..."
+          for i in $(seq 1 270); do
+            if nc -z 127.0.0.1 3389 2>/dev/null; then
+              echo "Windows is up after $((i*20/60)) min"
+              exit 0
+            fi
+            [ $((i % 15)) = 0 ] && { echo "$((i*20/60)) min elapsed"; docker logs windows 2>&1 | tail -3; }
+            sleep 20
+          done
+          echo "RDP did not come up. Last container log:"; docker logs windows 2>&1 | tail -60
+          exit 1
 
       - name: Join Tailscale network
         continue-on-error: true
@@ -115,67 +161,92 @@ jobs:
           sudo mkdir -p /var/lib/tailscale
           sudo nohup tailscaled --state=/var/lib/tailscale/tailscaled.state >/tmp/tailscaled.log 2>&1 &
           sleep 5
-          sudo tailscale up --hostname=win10-actions --authkey="${{ secrets.TS_AUTH_KEY }}" --accept-routes=false || echo "Tailscale unavailable, web tunnel is the fallback"
+          sudo tailscale up --hostname=win11-actions --authkey="${{ secrets.TS_AUTH_KEY }}" --accept-routes=false || echo "Tailscale unavailable"
+          tailscale ip -4 || true
 
-      - name: Web access via SSH tunnel (no account, no VPN)
+      - name: Web access via cloudflared (no account, no VPN)
         run: |
-          # noVNC viewer listens on 8006 INSIDE the runner only.
-          # localhost.run gives a public https URL over plain SSH: no signup, no card.
-          nohup ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=60 -R 80:localhost:8006 nokey@localhost.run > /tmp/tunnel.log 2>&1 &
+          if [ -n "${{ secrets.CF_TUNNEL_TOKEN }}" ]; then
+            # Stable domain: named tunnel configured in the Cloudflare dashboard.
+            cloudflared tunnel --no-autoupdate run --token "${{ secrets.CF_TUNNEL_TOKEN }}" > /tmp/tunnel.log 2>&1 &
+            echo "Named tunnel started (stable domain)"
+          else
+            cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8006 > /tmp/tunnel.log 2>&1 &
+          fi
           echo "Waiting for the public URL..."
           URL=""
-          for i in $(seq 1 30); do
-            URL=$(grep -oE 'https://[a-z0-9-]+\.(lhr\.life|localhost\.run)' /tmp/tunnel.log | head -1)
+          for i in $(seq 1 60); do
+            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/tunnel.log | head -1 || true)
             [ -n "$URL" ] && break
-            sleep 10
+            sleep 5
           done
-          if [ -n "$URL" ]; then
-            echo "=================================================="
-            echo "WEB URL (works without VPN): $URL"
-            echo "Windows login: Matin / your WIN_PASSWORD"
-            echo "=================================================="
-          else
-            echo "SSH tunnel failed to start:"; tail -20 /tmp/tunnel.log || true
-          fi
-          while true; do sleep 300; grep -oE 'https://[a-z0-9-]+\.(lhr\.life|localhost\.run)' /tmp/tunnel.log | tail -1; done &
-          sleep 5
+          echo "=================================================="
+          echo "WEB URL: ${URL:-see this step's log (named tunnel uses its own domain)}"
+          echo "Windows login: Matin / your WIN_PASSWORD"
+          echo "=================================================="
+          tail -20 /tmp/tunnel.log || true
+
+      - name: Display connection info
+        run: |
+          echo "========================================"
+          echo "  WINDOWS IS READY"
+          echo "========================================"
+          echo "Browser (no VPN):"
+          grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/tunnel.log | tail -1 || echo "(named tunnel: use your own domain)"
+          echo ""
+          echo "RDP: <tailscale-ip>:3389  user Matin, password from WIN_PASSWORD"
+          echo "Tailscale IP: $(tailscale ip -4 2>/dev/null || echo 'not joined')"
+          echo ""
+          echo "Backup runs automatically; restore via workflow input restore_tag."
+          echo "========================================"
 
       - name: Auto backup before the 6h cap
         run: |
-          # Start the first backup at minute ~290 of the job, leaving ~60 min
-          # for stop + compress + upload before GitHub's 6h hard cap.
+          # Disk is sparse (ALLOCATE=N), so tar only reads real data.
+          # Deadline: the backup must be finished by minute 330 of the job.
           NOW=$(date +%s)
-          BK_MIN="${BACKUP_MINUTES:-290}"
-          TARGET=$((JOB_START + BK_MIN*60))
+          TARGET=$((JOB_START + BACKUP_MINUTES*60))
           SLEEP=$((TARGET - NOW))
           [ "$SLEEP" -lt 60 ] && SLEEP=60
-          echo "First backup in $((SLEEP/60)) min"
+          DEADLINE=$((JOB_START + 330*60))
+          echo "First backup in $((SLEEP/60)) min (deadline at minute 330)"
           while true; do
             sleep "$SLEEP"
             TAG="win-$(date -u +%Y%m%d-%H%M%S)"
-            echo "Backup $TAG"
+            echo "Backup $TAG started at $(date -u +%H:%M)"
             docker compose stop -t 120
             WORK="$(mktemp -d)"
-            echo "Compressing and splitting..."
-            tar --sparse --exclude='*.iso' -cpf - -C storage . \
-              | zstd -T0 -3 \
-              | split -b 1900M -d -a 3 "$WORK/win.tar.zst.part"
+            if ! ( tar --sparse --exclude='*.iso' -cpf - -C storage . \
+                   | zstd -T0 -3 \
+                   | split -b 1900M -d -a 3 "$WORK/win.tar.zst.part" ); then
+              echo "Compression failed, restarting Windows"; docker compose start; exit 1
+            fi
             ( cd "$WORK" && sha256sum win.tar.zst.part* > SHA256SUMS )
-            echo "Uploading..."
+            echo "Compressed at $(date -u +%H:%M): $(du -sh "$WORK" | cut -f1)"
+            if [ "$(date +%s)" -gt "$DEADLINE" ]; then
+              echo "Deadline reached before upload, skipping this backup"
+              rm -rf "$WORK"; docker compose start; SLEEP=3600; continue
+            fi
             gh release create "$TAG" -R "$BACKUP_REPO" --title "$TAG" --notes "auto backup" || true
             for i in $(seq 1 10); do
               gh release view "$TAG" -R "$BACKUP_REPO" >/dev/null 2>&1 && break
               sleep 10
             done
+            failed=0
             for part in "$WORK"/win.tar.zst.part*; do
+              ok=0
               for i in 1 2 3 4 5; do
-                gh release upload "$TAG" "$part" -R "$BACKUP_REPO" --clobber && break
-                [ "$i" = 5 ] && { echo "upload failed: $part" >&2; exit 1; }
+                gh release upload "$TAG" "$part" -R "$BACKUP_REPO" --clobber && { ok=1; break; }
                 sleep 15
               done
+              [ "$ok" = 1 ] || { echo "upload failed: $part"; failed=1; break; }
             done
+            if [ "$failed" = 1 ]; then
+              rm -rf "$WORK"; docker compose start; exit 1
+            fi
             gh release upload "$TAG" "$WORK/SHA256SUMS" -R "$BACKUP_REPO" --clobber || true
             rm -rf "$WORK"
             docker compose start
+            echo "Backup $TAG done at $(date -u +%H:%M)"
             SLEEP=3600
           done

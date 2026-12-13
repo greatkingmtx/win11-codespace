@@ -2,15 +2,13 @@ name: windows11-desktop
 
 # Real Windows 11 Pro (QEMU + KVM in Docker) on a free public-repo runner:
 # 4 vCPU / 16 GB RAM / 14 GB SSD documented, ~113 GB free after cleanup.
-# Remote: Tailscale RDP, cloudflared web viewer, RustDesk inside the guest.
+# Remote: Tailscale RDP, RustDesk inside the guest.
 # Backup: automatic, chunked (<=1.9 GB), stored as GitHub Releases.
 #
 # REQUIRED secrets (Settings > Secrets and variables > Actions):
 #   WIN_PASSWORD    Windows password for the user "Matin"
 #   TS_AUTH_KEY     Tailscale auth key (must be REUSABLE)
 #   BACKUP_TOKEN    fine-grained PAT with Contents: read/write on THIS repo
-# OPTIONAL:
-#   CF_TUNNEL_TOKEN cloudflared named-tunnel token (stable https domain)
 #
 # WARNING: using Actions as a personal desktop violates GitHub's Terms for
 # Additional Products and Features. Documented outcome: job termination,
@@ -82,12 +80,6 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq zstd curl unzip netcat-openbsd
-
-      - name: Install cloudflared
-        run: |
-          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /usr/local/bin/cloudflared
-          chmod +x /usr/local/bin/cloudflared
-          cloudflared --version
 
       - name: Prepare storage (restore or fresh)
         run: |
@@ -164,36 +156,11 @@ jobs:
           sudo tailscale up --hostname=win11-actions --authkey="${{ secrets.TS_AUTH_KEY }}" --accept-routes=false || echo "Tailscale unavailable"
           tailscale ip -4 || true
 
-      - name: Web access via cloudflared (no account, no VPN)
-        run: |
-          if [ -n "${{ secrets.CF_TUNNEL_TOKEN }}" ]; then
-            # Stable domain: named tunnel configured in the Cloudflare dashboard.
-            cloudflared tunnel --no-autoupdate run --token "${{ secrets.CF_TUNNEL_TOKEN }}" > /tmp/tunnel.log 2>&1 &
-            echo "Named tunnel started (stable domain)"
-          else
-            cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8006 > /tmp/tunnel.log 2>&1 &
-          fi
-          echo "Waiting for the public URL..."
-          URL=""
-          for i in $(seq 1 60); do
-            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/tunnel.log | head -1 || true)
-            [ -n "$URL" ] && break
-            sleep 5
-          done
-          echo "=================================================="
-          echo "WEB URL: ${URL:-see this step's log (named tunnel uses its own domain)}"
-          echo "Windows login: Matin / your WIN_PASSWORD"
-          echo "=================================================="
-          tail -20 /tmp/tunnel.log || true
-
       - name: Display connection info
         run: |
           echo "========================================"
           echo "  WINDOWS IS READY"
           echo "========================================"
-          echo "Browser (no VPN):"
-          grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/tunnel.log | tail -1 || echo "(named tunnel: use your own domain)"
-          echo ""
           echo "RDP: <tailscale-ip>:3389  user Matin, password from WIN_PASSWORD"
           echo "Tailscale IP: $(tailscale ip -4 2>/dev/null || echo 'not joined')"
           echo ""
@@ -250,3 +217,4 @@ jobs:
             echo "Backup $TAG done at $(date -u +%H:%M)"
             SLEEP=3600
           done
+          

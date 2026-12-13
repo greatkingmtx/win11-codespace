@@ -2,23 +2,27 @@ services:
   windows:
     image: dockurr/windows
     container_name: windows
-    network_mode: bridge
     environment:
       VERSION: "${WIN_VERSION:-11}"
-      DISK_SIZE: "${DISK_SIZE:-40G}"
-      RAM_SIZE: "${RAM_SIZE:-20G}"
-      CPU_CORES: "${CPU_CORES:-6}"
+      DISK_SIZE: "${DISK_SIZE:-64G}"
+      # Sparse disk: Windows sees 64G, the file only grows with real data.
+      ALLOCATE: "N"
+      RAM_SIZE: "${RAM_SIZE:-12G}"
+      CPU_CORES: "${CPU_CORES:-4}"
       USERNAME: "${WIN_USERNAME:?missing}"
       PASSWORD: "${WIN_PASSWORD:?missing}"
+      DISPLAY_WIDTH: "1920"
+      DISPLAY_HEIGHT: "1080"
+      DISPLAY_DEPTH: "32"
     devices:
       - /dev/kvm
       - /dev/net/tun
     cap_add:
       - NET_ADMIN
     ports:
+      # Bound to localhost only: reachable through the cloudflared tunnel.
       - "127.0.0.1:8006:8006"
-      - "3389:3389/tcp"
-      - "3389:3389/udp"
+      - "127.0.0.1:3389:3389/tcp"
     volumes:
       - "${STORAGE_DIR}:/storage"
       - "${SHARED_DIR}:/shared"

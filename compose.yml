@@ -20,9 +20,9 @@ services:
     cap_add:
       - NET_ADMIN
     ports:
-      # Bound to localhost only: reachable through the cloudflared tunnel.
+      # RDP is reachable over Tailscale; web viewer stays local.
       - "127.0.0.1:8006:8006"
-      - "127.0.0.1:3389:3389/tcp"
+      - "3389:3389/tcp"
     volumes:
       - "${STORAGE_DIR}:/storage"
       - "${SHARED_DIR}:/shared"
@@ -31,3 +31,4 @@ services:
       - 168.63.129.16
     restart: unless-stopped
     stop_grace_period: 2m
+    

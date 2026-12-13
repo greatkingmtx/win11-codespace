@@ -22,6 +22,7 @@ services:
     volumes:
       - "${STORAGE_DIR}:/storage"
       - "${SHARED_DIR}:/shared"
+      - "./oem:/oem"
     dns:
       - 168.63.129.16
     restart: unless-stopped

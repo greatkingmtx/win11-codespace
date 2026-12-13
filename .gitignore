@@ -4,3 +4,4 @@ shared/
 *.zst
 *.part*
 .env
+oem/rustdesk-password.txt

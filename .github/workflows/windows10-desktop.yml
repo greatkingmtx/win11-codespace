@@ -108,10 +108,10 @@ jobs:
 
       - name: Auto backup before the 6h cap
         run: |
-          # Start the first backup at minute ~295 of the job, leaving ~55 min
+          # Start the first backup at minute ~290 of the job, leaving ~60 min
           # for stop + compress + upload before GitHub's 6h hard cap.
           NOW=$(date +%s)
-          TARGET=$((JOB_START + 295*60))
+          TARGET=$((JOB_START + 290*60))
           SLEEP=$((TARGET - NOW))
           [ "$SLEEP" -lt 60 ] && SLEEP=60
           echo "First backup in $((SLEEP/60)) min"
@@ -120,20 +120,25 @@ jobs:
             TAG="win-$(date -u +%Y%m%d-%H%M%S)"
             echo "Backup $TAG"
             docker compose stop -t 120
-            gh release create "$TAG" -R "$BACKUP_REPO" --title "$TAG" --notes "auto backup" || true
             WORK="$(mktemp -d)"
-            export WORK
+            echo "Compressing and splitting..."
             tar --sparse --exclude='*.iso' -cpf - -C storage . \
               | zstd -T0 -3 \
-              | split -b 1900M -d -a 3 --filter='
-                  part="$WORK/$FILE"; cat > "$part"
-                  ( cd "$WORK" && sha256sum "$FILE" >> SHA256SUMS )
-                  for i in 1 2 3 4 5; do
-                    gh release upload "$TAG" "$part" -R "$BACKUP_REPO" --clobber && break
-                    [ "$i" = 5 ] && exit 1
-                    sleep 15
-                  done
-                  rm -f "$part"' - win.tar.zst.part
+              | split -b 1900M -d -a 3 "$WORK/win.tar.zst.part"
+            ( cd "$WORK" && sha256sum win.tar.zst.part* > SHA256SUMS )
+            echo "Uploading..."
+            gh release create "$TAG" -R "$BACKUP_REPO" --title "$TAG" --notes "auto backup" || true
+            for i in $(seq 1 10); do
+              gh release view "$TAG" -R "$BACKUP_REPO" >/dev/null 2>&1 && break
+              sleep 10
+            done
+            for part in "$WORK"/win.tar.zst.part*; do
+              for i in 1 2 3 4 5; do
+                gh release upload "$TAG" "$part" -R "$BACKUP_REPO" --clobber && break
+                [ "$i" = 5 ] && { echo "upload failed: $part" >&2; exit 1; }
+                sleep 15
+              done
+            done
             gh release upload "$TAG" "$WORK/SHA256SUMS" -R "$BACKUP_REPO" --clobber || true
             rm -rf "$WORK"
             docker compose start

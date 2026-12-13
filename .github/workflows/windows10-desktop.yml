@@ -36,7 +36,7 @@ jobs:
       DISK_SIZE: ${{ github.event.inputs.disk_size }}
       RAM_SIZE: "10G"
       CPU_CORES: "3"
-      WIN_USERNAME: user
+      WIN_USERNAME: Matin
       WIN_PASSWORD: ${{ secrets.WIN_PASSWORD }}
       BACKUP_REPO: ${{ github.repository }}
       GH_TOKEN: ${{ secrets.BACKUP_TOKEN }}
@@ -96,15 +96,36 @@ jobs:
           docker logs windows 2>&1 | tail -20
 
       - name: Join Tailscale network
+        continue-on-error: true
         run: |
           curl -fsSL https://tailscale.com/install.sh | sh
           sudo mkdir -p /var/lib/tailscale
           sudo nohup tailscaled --state=/var/lib/tailscale/tailscaled.state >/tmp/tailscaled.log 2>&1 &
           sleep 5
-          sudo tailscale up --hostname=win10-actions --authkey="${{ secrets.TS_AUTH_KEY }}" --accept-routes=false
-          tailscale ip -4
-          echo "RDP via Windows App -> win10-actions:3389"
-          echo "Device list: https://login.tailscale.com/admin/machines"
+          sudo tailscale up --hostname=win10-actions --authkey="${{ secrets.TS_AUTH_KEY }}" --accept-routes=false || echo "Tailscale unavailable, web tunnel is the fallback"
+
+      - name: Web access via Cloudflare quick tunnel
+        run: |
+          # No VPN needed: the web viewer (noVNC) is the Windows screen.
+          # A quick tunnel needs NO account and NO card. URL appears in the log.
+          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o cloudflared
+          chmod +x cloudflared
+          nohup ./cloudflared tunnel --url http://127.0.0.1:8006 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
+          echo "Waiting for the public URL..."
+          URL=""
+          for i in $(seq 1 30); do
+            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -1)
+            [ -n "$URL" ] && break
+            sleep 10
+          done
+          if [ -n "$URL" ]; then
+            echo "=================================================="
+            echo "WEB URL (works without VPN): $URL"
+            echo "Login: Matin / your WIN_PASSWORD"
+            echo "=================================================="
+          else
+            echo "Cloudflare tunnel failed to start:"; tail -20 /tmp/cloudflared.log || true
+          fi
 
       - name: Auto backup before the 6h cap
         run: |

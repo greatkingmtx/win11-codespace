@@ -24,6 +24,13 @@ on:
         description: "VM disk size"
         required: false
         default: "60G"
+      backup_minutes:
+        description: "Minutes after start before the first backup (default 290)"
+        required: false
+        default: "290"
+  schedule:
+    # Re-run every 6 hours: restores the latest backup and brings Windows back up.
+    - cron: "17 */6 * * *"
 
 jobs:
   windows:
@@ -39,6 +46,7 @@ jobs:
       WIN_USERNAME: Matin
       WIN_PASSWORD: ${{ secrets.WIN_PASSWORD }}
       BACKUP_REPO: ${{ github.repository }}
+      BACKUP_MINUTES: ${{ github.event.inputs.backup_minutes }}
       GH_TOKEN: ${{ secrets.BACKUP_TOKEN }}
     steps:
       - uses: actions/checkout@v4
@@ -69,6 +77,11 @@ jobs:
         run: |
           mkdir -p storage shared
           TAG="${{ github.event.inputs.restore_tag }}"
+          if [ -z "$TAG" ] && [ "${{ github.event_name }}" = "schedule" ]; then
+            # On the 6-hourly schedule, always continue from the newest backup.
+            TAG="$(gh release list -R "$BACKUP_REPO" --limit 200 --json tagName -q '.[].tagName' | grep '^win-' | sort -r | head -1 || true)"
+            echo "Scheduled run: newest backup is $TAG"
+          fi
           if [ -n "$TAG" ]; then
             echo "Restoring backup $TAG"
             gh release download "$TAG" -R "$BACKUP_REPO" -p SHA256SUMS --clobber
@@ -109,7 +122,8 @@ jobs:
           # Start the first backup at minute ~290 of the job, leaving ~60 min
           # for stop + compress + upload before GitHub's 6h hard cap.
           NOW=$(date +%s)
-          TARGET=$((JOB_START + 290*60))
+          BK_MIN="${BACKUP_MINUTES:-290}"
+          TARGET=$((JOB_START + BK_MIN*60))
           SLEEP=$((TARGET - NOW))
           [ "$SLEEP" -lt 60 ] && SLEEP=60
           echo "First backup in $((SLEEP/60)) min"

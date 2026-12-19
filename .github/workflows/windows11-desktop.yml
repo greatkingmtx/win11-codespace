@@ -162,7 +162,6 @@ jobs:
 
       - name: Start Windows
         run: |
-          printf '%s' "$WIN_PASSWORD" > oem/rustdesk-password.txt
           docker compose up -d
           # If Windows is shut down from inside, the container must stay stopped
           docker update --restart=no windows

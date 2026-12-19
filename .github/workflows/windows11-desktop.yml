@@ -12,7 +12,6 @@ name: windows11-desktop
 #   TS_AUTH_KEY    Tailscale auth key (Reusable, and tick Ephemeral)
 #   BACKUP_TOKEN   fine-grained PAT, Contents read/write on the BACKUP repo
 #   BACKUP_REPO    owner/name of a PRIVATE repo, e.g. greatkingmtx/win-state
-#   NTFY_TOPIC     (optional) private link to the web viewer is sent here
 #
 # NOTE: GitHub's terms do not allow using Actions as a personal desktop.
 
@@ -62,7 +61,6 @@ jobs:
       BACKUP_MINUTES: ${{ github.event.inputs.backup_minutes || '310' }}
       RESTORE_TAG: ${{ github.event.inputs.restore_tag }}
       TS_AUTH_KEY: ${{ secrets.TS_AUTH_KEY }}
-      NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
       GH_TOKEN: ${{ secrets.BACKUP_TOKEN }}
     steps:
       - uses: actions/checkout@v4
@@ -162,6 +160,8 @@ jobs:
 
       - name: Start Windows
         run: |
+          # Publish the web viewer on all interfaces so it is reachable over Tailscale
+          sed -i 's/127\.0\.0\.1:8006:8006/8006:8006/' compose.yml
           docker compose up -d
           # If Windows is shut down from inside, the container must stay stopped
           docker update --restart=no windows
@@ -171,6 +171,24 @@ jobs:
             sleep 10
           done
           docker logs windows 2>&1 | tail -20
+
+      - name: Join Tailscale network
+        if: ${{ env.TS_AUTH_KEY != '' }}
+        continue-on-error: true
+        run: |
+          curl -fsSL https://tailscale.com/install.sh | sh
+          sudo mkdir -p /var/lib/tailscale
+          sudo nohup tailscaled --state=/var/lib/tailscale/tailscaled.state >/tmp/tailscaled.log 2>&1 &
+          sleep 5
+          sudo tailscale up --hostname=win11-actions --authkey="$TS_AUTH_KEY" --accept-routes=false || echo "Tailscale unavailable"
+          tailscale ip -4 || true
+
+      - name: Connection info
+        run: |
+          IP="$(tailscale ip -4 2>/dev/null || true)"
+          echo "Tailscale IP: ${IP:-not joined}"
+          echo "Watch the screen: http://${IP:-<ip>}:8006"
+          echo "RDP: ${IP:-<ip>}:3389, user Matin, password = WIN_PASSWORD"
 
       - name: Wait for Windows (real RDP handshake)
         continue-on-error: true
@@ -194,35 +212,6 @@ jobs:
           done
           echo "RDP not answering yet, continuing anyway"
           exit 0
-
-      - name: Join Tailscale network
-        if: ${{ env.TS_AUTH_KEY != '' }}
-        continue-on-error: true
-        run: |
-          curl -fsSL https://tailscale.com/install.sh | sh
-          sudo mkdir -p /var/lib/tailscale
-          sudo nohup tailscaled --state=/var/lib/tailscale/tailscaled.state >/tmp/tailscaled.log 2>&1 &
-          sleep 5
-          sudo tailscale up --hostname=win11-actions --authkey="$TS_AUTH_KEY" --accept-routes=false || echo "Tailscale unavailable"
-          tailscale ip -4 || true
-
-      - name: Private web viewer link (optional)
-        if: ${{ env.NTFY_TOPIC != '' }}
-        continue-on-error: true
-        run: |
-          curl -sL -o cf https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
-          chmod +x cf
-          setsid nohup ./cf tunnel --url http://127.0.0.1:8006 > cf.log 2>&1 &
-          sleep 20
-          URL="$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' cf.log | head -1)"
-          curl -s -d "Windows viewer: $URL" "ntfy.sh/$NTFY_TOPIC" > /dev/null
-          echo "Viewer link sent to ntfy"
-
-      - name: Connection info
-        run: |
-          echo "WINDOWS RUNNING"
-          echo "RDP: <tailscale-ip>:3389, user Matin, password = WIN_PASSWORD"
-          echo "Tailscale IP: $(tailscale ip -4 2>/dev/null || echo 'not joined')"
 
       - name: Run, then final backup
         id: backup

@@ -1,0 +1,316 @@
+name: windows11-desktop
+
+# Windows 11 Pro (QEMU + KVM in Docker) on a free public-repo runner.
+# 4 vCPU / 16 GB RAM runner; the VM gets 4 cores and 12 GB.
+#
+# Cycle (about 5.5 h):
+#   restore newest backup -> run Windows -> at BACKUP_MINUTES stop it cleanly,
+#   compress, upload to the PRIVATE backup repo -> start the next run.
+#
+# Secrets (Settings > Secrets and variables > Actions):
+#   WIN_PASSWORD   password for the Windows user "Matin"
+#   TS_AUTH_KEY    Tailscale auth key (Reusable, and tick Ephemeral)
+#   BACKUP_TOKEN   fine-grained PAT, Contents read/write on the BACKUP repo
+#   BACKUP_REPO    owner/name of a PRIVATE repo, e.g. greatkingmtx/win-state
+#
+# NOTE: GitHub's terms do not allow using Actions as a personal desktop.
+
+on:
+  workflow_dispatch:
+    inputs:
+      restore_tag:
+        description: "Backup tag to restore (empty = newest)"
+        required: false
+        default: ""
+      disk_size:
+        description: "VM disk size (only used for a fresh install)"
+        required: false
+        default: "64G"
+      backup_minutes:
+        description: "Minutes after job start when the final backup begins (max 315)"
+        required: false
+        default: "310"
+  schedule:
+    # Safety net only. The job normally starts the next run itself.
+    - cron: "7 */3 * * *"
+
+# Never cancel a running job: it may be in the middle of a backup.
+# A new run waits until the current one has finished.
+concurrency:
+  group: windows-desktop
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  windows:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      STORAGE_DIR: ${{ github.workspace }}/storage
+      SHARED_DIR: ${{ github.workspace }}/shared
+      WIN_VERSION: "11"
+      DISK_SIZE: ${{ github.event.inputs.disk_size || '64G' }}
+      RAM_SIZE: "12G"
+      CPU_CORES: "4"
+      WIN_USERNAME: Matin
+      WIN_PASSWORD: ${{ secrets.WIN_PASSWORD }}
+      BACKUP_REPO: ${{ secrets.BACKUP_REPO }}
+      BACKUP_MINUTES: ${{ github.event.inputs.backup_minutes || '310' }}
+      RESTORE_TAG: ${{ github.event.inputs.restore_tag }}
+      TS_AUTH_KEY: ${{ secrets.TS_AUTH_KEY }}
+      GH_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+      GODEBUG: http2client=0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start time and backup repo check
+        run: |
+          echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+          if [ -z "$BACKUP_REPO" ]; then echo "Secret BACKUP_REPO is empty"; exit 1; fi
+          PRIV="$(gh repo view "$BACKUP_REPO" --json isPrivate -q .isPrivate)"
+          if [ "$PRIV" != "true" ]; then
+            echo "BACKUP_REPO must be a PRIVATE repo that the token can access"
+            exit 1
+          fi
+          echo "Backup repo is private and reachable"
+
+      - name: Enable KVM and tun
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+          sudo mkdir -p /dev/net
+          [ -c /dev/net/tun ] || sudo mknod /dev/net/tun c 10 200
+          sudo chmod 666 /dev/net/tun
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          sudo docker image prune -af || true
+          df -h /
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd curl
+
+      - name: Prepare storage (restore or fresh)
+        run: |
+          set +e
+          set -o pipefail
+          mkdir -p storage shared
+
+          # Download one part, verify its checksum, retry on network errors
+          fetch_part() {
+            local tag="$1" p="$2" w="$3" n
+            for n in 1 2 3 4 5; do
+              rm -f "$w/$p"
+              if gh release download "$tag" -R "$BACKUP_REPO" -p "$p" -D "$w" --clobber \
+                 && ( cd "$w" && grep "  $p\$" SHA256SUMS | sha256sum -c --status - ); then
+                return 0
+              fi
+              echo "download of $p failed (try $n), retrying"
+              sleep 10
+            done
+            return 1
+          }
+
+          restore_one() {
+            local tag="$1" w="$2" parts p n got=0
+            for n in 1 2 3 4 5; do
+              if gh release download "$tag" -R "$BACKUP_REPO" -p SHA256SUMS -D "$w" --clobber; then got=1; break; fi
+              sleep 10
+            done
+            [ "$got" = 1 ] || return 1
+            mapfile -t parts < <(awk '{print $2}' "$w/SHA256SUMS" | sort)
+            [ "${#parts[@]}" -gt 0 ] || return 1
+            for p in "${parts[@]}"; do
+              fetch_part "$tag" "$p" "$w" || return 1
+            done
+            rm -rf storage shared
+            if ! ( cd "$w" && cat "${parts[@]}" ) | zstd -dc | tar --sparse -xpf - -C .; then
+              return 1
+            fi
+            [ -n "$(ls -A storage 2>/dev/null)" ] || return 1
+            return 0
+          }
+
+          ok=0
+          for i in 1 2 3; do
+            if list="$(gh release list -R "$BACKUP_REPO" --limit 30 --json tagName -q '.[].tagName')"; then
+              ok=1
+              break
+            fi
+            sleep 10
+          done
+          if [ "$ok" != 1 ]; then
+            echo "Cannot list backups (token or network). Stopping instead of risking a fresh install."
+            exit 1
+          fi
+
+          CANDS="$RESTORE_TAG $(echo "$list" | grep '^win-' | sort -r | head -5 | tr '\n' ' ')"
+          if [ -z "$(echo $CANDS)" ]; then
+            echo "No backups yet: fresh Windows install"
+          else
+            restored=0
+            for CAND in $CANDS; do
+              echo "Trying $CAND"
+              W="$(mktemp -d)"
+              if restore_one "$CAND" "$W"; then
+                restored=1
+                rm -rf "$W"
+                echo "Restored $CAND"
+                break
+              fi
+              echo "$CAND is unusable, trying an older one"
+              rm -rf "$W"
+            done
+            if [ "$restored" != 1 ]; then
+              echo "Backups exist but none could be restored. Stopping to protect them."
+              exit 1
+            fi
+          fi
+          mkdir -p storage shared
+          df -h /
+
+      - name: Start Windows
+        run: |
+          # Publish the web viewer on all interfaces so it is reachable over Tailscale
+          sed -i 's/127\.0\.0\.1:8006:8006/8006:8006/' compose.yml
+          # Also publish RDP over UDP (compose only had TCP). RDP-UDP copes much
+          # better with latency and packet loss.
+          sed -i 's|^\( *\)- "3389:3389/tcp"|&\n\1- "3389:3389/udp"|' compose.yml
+          grep -n '8006\|3389' compose.yml
+          docker compose up -d
+          # If Windows is shut down from inside, the container must stay stopped
+          docker update --restart=no windows
+          echo "Waiting for the web viewer (8006)..."
+          for i in $(seq 1 60); do
+            if curl -fsS -o /dev/null http://127.0.0.1:8006/; then echo "viewer up after $((i*10))s"; break; fi
+            sleep 10
+          done
+          docker logs windows 2>&1 | tail -20
+
+      - name: Join Tailscale network
+        if: ${{ env.TS_AUTH_KEY != '' }}
+        continue-on-error: true
+        run: |
+          curl -fsSL https://tailscale.com/install.sh | sh
+          sudo mkdir -p /var/lib/tailscale
+          sudo nohup tailscaled --state=/var/lib/tailscale/tailscaled.state >/tmp/tailscaled.log 2>&1 &
+          sleep 5
+          sudo tailscale up --hostname=win11-actions --authkey="$TS_AUTH_KEY" --accept-routes=false || echo "Tailscale unavailable"
+          tailscale ip -4 || true
+
+      - name: Connection info
+        run: |
+          IP="$(tailscale ip -4 2>/dev/null || true)"
+          echo "Tailscale IP: ${IP:-not joined}"
+          echo "Watch the screen: http://${IP:-<ip>}:8006"
+          echo "RDP: ${IP:-<ip>}:3389, user Matin, password = WIN_PASSWORD"
+
+      - name: Wait for Windows (real RDP handshake)
+        continue-on-error: true
+        timeout-minutes: 75
+        run: |
+          # Port 3389 is published by Docker and accepts connections even while
+          # Windows is still installing, so a plain port check is meaningless.
+          # Here we send an RDP negotiation request and wait for a real answer.
+          probe() {
+            timeout 5 bash -c '
+              exec 3<>/dev/tcp/127.0.0.1/3389 || exit 1
+              printf "\x03\x00\x00\x13\x0e\xe0\x00\x00\x00\x00\x00\x01\x00\x08\x00\x03\x00\x00\x00" >&3
+              n=$(head -c 4 <&3 | od -An -tx1 | tr -d " \n")
+              [ "${n:0:2}" = "03" ]
+            ' 2>/dev/null
+          }
+          for i in $(seq 1 225); do
+            if probe; then echo "RDP answers after about $((i*20/60)) min"; exit 0; fi
+            if [ $((i % 12)) = 0 ]; then echo "$((i*20/60)) min elapsed"; docker logs windows 2>&1 | tail -2; fi
+            sleep 20
+          done
+          echo "RDP not answering yet, continuing anyway"
+          exit 0
+
+      - name: Run, then final backup
+        id: backup
+        run: |
+          set -o pipefail
+          END=$((JOB_START + BACKUP_MINUTES * 60))
+          echo "Windows runs until minute $BACKUP_MINUTES, then the final backup starts."
+          while [ "$(date +%s)" -lt "$END" ] && [ -n "$(docker ps -q -f name=windows)" ]; do
+            sleep 20
+          done
+
+          ELAPSED=$(( $(date +%s) - JOB_START ))
+          if [ "$(date +%s)" -lt "$END" ] && [ "$ELAPSED" -lt 3600 ]; then
+            echo "Windows stopped after only $((ELAPSED/60)) min. Not saving anything, something is wrong."
+            docker logs windows 2>&1 | tail -40
+            exit 1
+          fi
+
+          echo "attempted=true" >> "$GITHUB_OUTPUT"
+          TAG="win-$(date -u +%Y%m%d-%H%M%S)"
+          echo "Backup $TAG starting"
+          docker compose stop -t 240 || true
+          sync
+
+          WORK="$(mktemp -d)"
+          made=0
+          for attempt in 1 2; do
+            rm -f "$WORK"/win.tar.zst.part*
+            if tar --sparse --exclude='*.iso' -cpf - storage shared \
+                 | zstd -T0 -3 \
+                 | split -b 1900M -d -a 3 - "$WORK/win.tar.zst.part"; then
+              if [ -s "$WORK/win.tar.zst.part000" ]; then made=1; break; fi
+            fi
+            echo "compression attempt $attempt failed"
+          done
+          [ "$made" = 1 ] || { echo "Compression failed twice"; exit 1; }
+
+          ( cd "$WORK" && sha256sum win.tar.zst.part* > SHA256SUMS )
+          echo "Compressed size: $(du -sh "$WORK" | cut -f1)"
+
+          gh release create "$TAG" -R "$BACKUP_REPO" --title "$TAG" --notes "auto backup" > /dev/null || true
+          sleep 5
+
+          up=1
+          for part in "$WORK"/win.tar.zst.part*; do
+            ok=0
+            for i in 1 2 3 4 5; do
+              if gh release upload "$TAG" "$part" -R "$BACKUP_REPO" --clobber > /dev/null; then ok=1; break; fi
+              sleep 15
+            done
+            if [ "$ok" != 1 ]; then echo "upload failed: $(basename "$part")"; up=0; break; fi
+          done
+          if [ "$up" = 1 ]; then
+            ok=0
+            for i in 1 2 3 4 5; do
+              if gh release upload "$TAG" "$WORK/SHA256SUMS" -R "$BACKUP_REPO" --clobber > /dev/null; then ok=1; break; fi
+              sleep 15
+            done
+            [ "$ok" = 1 ] || up=0
+          fi
+          if [ "$up" != 1 ]; then
+            echo "Backup upload FAILED. Older backups are kept."
+            exit 1
+          fi
+          echo "Backup $TAG saved"
+
+          # Keep the newest two backups, delete the rest
+          gh release list -R "$BACKUP_REPO" --limit 100 --json tagName -q '.[].tagName' \
+            | grep '^win-' | sort -r | tail -n +3 \
+            | while read -r old; do
+                gh release delete "$old" -R "$BACKUP_REPO" --cleanup-tag -y > /dev/null || true
+              done || true
+          rm -rf "$WORK"
+
+      - name: Start the next run
+        if: ${{ !cancelled() && steps.backup.outputs.attempted == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run "$GITHUB_WORKFLOW" -R "$GITHUB_REPOSITORY"

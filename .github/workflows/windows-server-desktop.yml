@@ -84,8 +84,11 @@ jobs:
           powercfg /change monitor-timeout-ac 0
 
           # Server niceties: no Server Manager at logon, audio on
-          New-Item 'HKLM:\SOFTWARE\Microsoft\ServerManager' -Force | Out-Null
-          Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\ServerManager' -Name DoNotOpenServerManagerAtLogon -Value 1 -Type DWord
+                    try {
+            $sm = 'HKLM:\SOFTWARE\Microsoft\ServerManager'
+            if (-not (Test-Path $sm)) { New-Item $sm | Out-Null }
+            Set-ItemProperty $sm -Name DoNotOpenServerManagerAtLogon -Value 1 -Type DWord
+          } catch { Write-Host 'Server Manager setting unchanged' }
           foreach ($svc in 'AudioEndpointBuilder', 'Audiosrv') {
             Set-Service $svc -StartupType Automatic -ErrorAction SilentlyContinue
             Start-Service $svc -ErrorAction SilentlyContinue

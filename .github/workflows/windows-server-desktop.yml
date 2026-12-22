@@ -1,0 +1,318 @@
+name: windows-server-desktop
+
+# Windows Server 2025 Datacenter (native, no QEMU) on a free public-repo runner.
+# 4 vCPU / 16 GB RAM. Remote: Tailscale + RDP.
+#
+# The OS itself is NOT persistent (a new VM every run). What is persistent:
+#   - the user profile C:\Users\Matin (Desktop, Documents, Downloads, AppData)
+#   - C:\Users\Matin\apps.txt : Chocolatey package names, reinstalled each run
+# Backup goes to a PRIVATE repo (releases, tags srv-YYYYMMDD-HHMMSS).
+#
+# Secrets: WIN_PASSWORD, TS_AUTH_KEY, BACKUP_TOKEN, BACKUP_REPO (same as before)
+#
+# NOTE: GitHub's terms do not allow using Actions as a personal desktop.
+
+on:
+  workflow_dispatch:
+    inputs:
+      restore_tag:
+        description: "Backup tag to restore (empty = newest)"
+        required: false
+        default: ""
+      backup_minutes:
+        description: "Minutes after job start when the final backup begins (max 315)"
+        required: false
+        default: "310"
+  schedule:
+    # Safety net only. The job normally starts the next run itself.
+    - cron: "11 */3 * * *"
+
+concurrency:
+  group: windows-server-desktop
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  desktop:
+    runs-on: windows-2025
+    timeout-minutes: 355
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      WIN_USERNAME: Matin
+      WIN_PASSWORD: ${{ secrets.WIN_PASSWORD }}
+      BACKUP_REPO: ${{ secrets.BACKUP_REPO }}
+      BACKUP_MINUTES: ${{ github.event.inputs.backup_minutes || '310' }}
+      RESTORE_TAG: ${{ github.event.inputs.restore_tag }}
+      TS_AUTH_KEY: ${{ secrets.TS_AUTH_KEY }}
+      GH_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+      GODEBUG: http2client=0
+    steps:
+      - name: Start time and backup repo check
+        run: |
+          "JOB_START=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if (-not $env:BACKUP_REPO) { throw 'Secret BACKUP_REPO is empty' }
+          $priv = gh repo view $env:BACKUP_REPO --json isPrivate -q .isPrivate
+          if ("$priv".Trim() -ne 'true') { throw 'BACKUP_REPO must be a PRIVATE repo that the token can access' }
+          Write-Host 'Backup repo is private and reachable'
+          $global:LASTEXITCODE = 0
+
+      - name: User, Remote Desktop and system tuning
+        run: |
+          $name = $env:WIN_USERNAME
+          $pw = ConvertTo-SecureString $env:WIN_PASSWORD -AsPlainText -Force
+          if (-not (Get-LocalUser -Name $name -ErrorAction SilentlyContinue)) {
+            New-LocalUser -Name $name -Password $pw -PasswordNeverExpires -AccountNeverExpires | Out-Null
+          }
+          Add-LocalGroupMember -Group 'Administrators' -Member $name -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group 'Remote Desktop Users' -Member $name -ErrorAction SilentlyContinue
+
+          # Remote Desktop on
+          Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 0
+          Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name UserAuthentication -Value 0
+          Enable-NetFirewallRule -DisplayGroup 'Remote Desktop'
+          Set-Service TermService -StartupType Automatic
+          Start-Service TermService
+
+          # Power: high performance, no sleep
+          powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c
+          powercfg /change standby-timeout-ac 0
+          powercfg /change monitor-timeout-ac 0
+
+          # Server niceties: no Server Manager at logon, audio on
+          New-Item 'HKLM:\SOFTWARE\Microsoft\ServerManager' -Force | Out-Null
+          Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\ServerManager' -Name DoNotOpenServerManagerAtLogon -Value 1 -Type DWord
+          foreach ($svc in 'AudioEndpointBuilder', 'Audiosrv') {
+            Set-Service $svc -StartupType Automatic -ErrorAction SilentlyContinue
+            Start-Service $svc -ErrorAction SilentlyContinue
+          }
+
+          # Defender real-time off (best effort)
+          try { Set-MpPreference -DisableRealtimeMonitoring $true } catch { Write-Host 'Defender setting unchanged' }
+
+          # Create the profile folder now so the backup can be restored into it
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Text;
+          using System.Runtime.InteropServices;
+          public static class UserProfileApi {
+            [DllImport("userenv.dll", CharSet = CharSet.Unicode)]
+            public static extern int CreateProfile(string pszUserSid, string pszUserName, StringBuilder pszProfilePath, uint cchProfilePath);
+          }
+          "@
+          $sid = (Get-LocalUser -Name $name).SID.Value
+          $sb = New-Object System.Text.StringBuilder 260
+          $hr = [UserProfileApi]::CreateProfile($sid, $name, $sb, 260)
+          Write-Host ("CreateProfile returned 0x{0:X}" -f $hr)
+          if (-not (Test-Path "C:\Users\$name")) { throw "Profile folder C:\Users\$name was not created" }
+          $global:LASTEXITCODE = 0
+
+      - name: Restore last backup (or start fresh)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $ProgressPreference = 'SilentlyContinue'
+          $name = $env:WIN_USERNAME
+          $profileDir = "C:\Users\$name"
+          $7z = (Get-Command 7z -ErrorAction SilentlyContinue).Source
+          if (-not $7z) { $7z = 'C:\Program Files\7-Zip\7z.exe' }
+
+          function Get-Asset($tag, $pattern, $dir) {
+            for ($n = 1; $n -le 5; $n++) {
+              gh release download $tag -R $env:BACKUP_REPO -p $pattern -D $dir --clobber | Out-Null
+              if ($LASTEXITCODE -eq 0) { return $true }
+              Start-Sleep 10
+            }
+            return $false
+          }
+
+          function Restore-One($tag) {
+            $dir = Join-Path $env:RUNNER_TEMP "rs-$tag"
+            $ex = Join-Path $env:RUNNER_TEMP 'extract'
+            Remove-Item $dir, $ex -Recurse -Force -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory $dir | Out-Null
+            if (-not (Get-Asset $tag 'SHA256SUMS' $dir)) { return $false }
+            $entries = @()
+            foreach ($line in Get-Content (Join-Path $dir 'SHA256SUMS')) {
+              if ($line -match '^([0-9a-fA-F]{64})\s+\*?(\S+)\s*$') {
+                $entries += [pscustomobject]@{ Hash = $Matches[1]; Name = $Matches[2] }
+              }
+            }
+            if ($entries.Count -eq 0) { return $false }
+            foreach ($e in $entries) {
+              $ok = $false
+              for ($n = 1; ($n -le 5) -and (-not $ok); $n++) {
+                $f = Join-Path $dir $e.Name
+                Remove-Item $f -ErrorAction SilentlyContinue
+                if ((Get-Asset $tag $e.Name $dir) -and ((Get-FileHash $f -Algorithm SHA256).Hash -ieq $e.Hash)) {
+                  $ok = $true
+                } else {
+                  Write-Host "download of $($e.Name) failed (try $n), retrying"
+                }
+              }
+              if (-not $ok) { return $false }
+            }
+            $first = Join-Path $dir (($entries | Sort-Object Name | Select-Object -First 1).Name)
+            & $7z x $first "-o$ex" -y | Out-Null
+            if ($LASTEXITCODE -gt 1) { return $false }
+            $srcDir = Join-Path $ex $name
+            if (-not (Test-Path $srcDir)) { return $false }
+            robocopy $srcDir $profileDir /E /COPY:DAT /XJ /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+            if ($LASTEXITCODE -ge 8) { return $false }
+            Remove-Item $dir, $ex -Recurse -Force -ErrorAction SilentlyContinue
+            return $true
+          }
+
+          $list = $null
+          for ($i = 1; $i -le 3; $i++) {
+            $out = gh release list -R $env:BACKUP_REPO --limit 30 --json tagName -q '.[].tagName'
+            if ($LASTEXITCODE -eq 0) { $list = @($out | Where-Object { $_ }); break }
+            Start-Sleep 10
+          }
+          if ($null -eq $list) { throw 'Cannot list backups (token or network). Stopping instead of risking a fresh start.' }
+
+          $cands = @()
+          if ($env:RESTORE_TAG) { $cands += $env:RESTORE_TAG }
+          $cands += @($list | Where-Object { $_ -like 'srv-*' } | Sort-Object -Descending | Select-Object -First 5)
+
+          if ($cands.Count -eq 0) {
+            Write-Host 'No backups yet: fresh start'
+          } else {
+            $restored = $false
+            foreach ($tag in $cands) {
+              Write-Host "Trying $tag"
+              if (Restore-One $tag) { $restored = $true; Write-Host "Restored $tag"; break }
+              Write-Host "$tag is unusable, trying an older one"
+            }
+            if (-not $restored) { throw 'Backups exist but none could be restored. Stopping to protect them.' }
+          }
+
+          # Per-user tweaks (loaded into the user's registry file before first logon):
+          # visual effects off, no transparency
+          reg load HKU\SRV "$profileDir\NTUSER.DAT" | Out-Null
+          reg add "HKU\SRV\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects" /v VisualFXSetting /t REG_DWORD /d 2 /f | Out-Null
+          reg add "HKU\SRV\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" /v EnableTransparency /t REG_DWORD /d 0 /f | Out-Null
+          [gc]::Collect()
+          Start-Sleep 2
+          reg unload HKU\SRV | Out-Null
+          $global:LASTEXITCODE = 0
+
+      - name: Join Tailscale network
+        if: ${{ env.TS_AUTH_KEY != '' }}
+        continue-on-error: true
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $ts = 'C:\Program Files\Tailscale\tailscale.exe'
+          if (-not (Test-Path $ts)) {
+            $msi = Join-Path $env:RUNNER_TEMP 'tailscale.msi'
+            try {
+              Invoke-WebRequest 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi' -OutFile $msi
+              Start-Process msiexec.exe -ArgumentList '/i', $msi, '/quiet', '/norestart' -Wait
+            } catch { Write-Host 'MSI download failed, trying Chocolatey' }
+          }
+          if (-not (Test-Path $ts)) { choco install tailscale -y --no-progress }
+          Start-Sleep 5
+          Start-Service Tailscale -ErrorAction SilentlyContinue
+          & $ts up "--authkey=$($env:TS_AUTH_KEY)" --hostname=win-actions --unattended
+          $ip = & $ts ip -4
+          Write-Host "Tailscale IP: $ip"
+          Write-Host "RDP: ${ip}:3389  user $($env:WIN_USERNAME)  password = WIN_PASSWORD"
+          $global:LASTEXITCODE = 0
+
+      - name: Reinstall apps from apps.txt
+        continue-on-error: true
+        run: |
+          $apps = "C:\Users\$($env:WIN_USERNAME)\apps.txt"
+          if (-not (Test-Path $apps)) {
+            Set-Content $apps "# One Chocolatey package name per line (example: googlechrome). Reinstalled on every run.`r`n"
+          }
+          foreach ($line in Get-Content $apps) {
+            $p = $line.Trim()
+            if ($p -and -not $p.StartsWith('#')) {
+              Write-Host "Installing $p"
+              choco install $p -y --no-progress
+            }
+          }
+          $global:LASTEXITCODE = 0
+
+      - name: Run, then final backup
+        id: backup
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $ProgressPreference = 'SilentlyContinue'
+          $name = $env:WIN_USERNAME
+          $profileDir = "C:\Users\$name"
+          $flag = Join-Path $profileDir 'save-now.txt'
+          $7z = (Get-Command 7z -ErrorAction SilentlyContinue).Source
+          if (-not $7z) { $7z = 'C:\Program Files\7-Zip\7z.exe' }
+
+          $end = [int64]$env:JOB_START + ([int]$env:BACKUP_MINUTES * 60)
+          Write-Host "Windows runs until minute $($env:BACKUP_MINUTES). Create $flag to save and restart earlier."
+          while (([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -lt $end) -and (-not (Test-Path $flag))) {
+            Start-Sleep 20
+          }
+          Remove-Item $flag -ErrorAction SilentlyContinue
+
+          "attempted=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $tag = 'srv-' + (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmss')
+          Write-Host "Backup $tag starting"
+
+          # Log everybody off so files are released
+          foreach ($l in @(quser 2>$null)) {
+            if ($l -match '\s(\d+)\s+(Active|Disc)') { logoff $Matches[1] }
+          }
+          Start-Sleep 15
+
+          $work = Join-Path $env:RUNNER_TEMP 'bk'
+          Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory $work | Out-Null
+          $arc = Join-Path $work 'srv.7z'
+          $excl = @('-xr!NTUSER.DAT*', '-xr!ntuser.ini', '-xr!UsrClass.dat*', '-xr!Temp', '-xr!INetCache',
+                    '-xr!Cache', '-xr!Cache_Data', '-xr!Code Cache', '-xr!GPUCache', '-xr!Crashpad', '-xr!WebCache')
+          & $7z a -t7z -mx=3 -mmt=on '-v1900m' $arc $profileDir @excl | Out-Host
+          if ($LASTEXITCODE -gt 1) { throw "7z failed with code $LASTEXITCODE" }
+          if (-not (Test-Path "$arc.001")) { throw 'Archive was not created' }
+
+          $lines = foreach ($f in Get-ChildItem $work -Filter 'srv.7z.*' | Sort-Object Name) {
+            "{0}  {1}" -f (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower(), $f.Name
+          }
+          Set-Content -Path (Join-Path $work 'SHA256SUMS') -Value $lines -Encoding ascii
+          $size = [math]::Round(((Get-ChildItem $work -Filter 'srv.7z.*' | Measure-Object Length -Sum).Sum) / 1GB, 2)
+          Write-Host "Compressed size: $size GB"
+
+          gh release create $tag -R $env:BACKUP_REPO --title $tag --notes 'auto backup' | Out-Null
+          Start-Sleep 5
+
+          function Send-File($path) {
+            for ($n = 1; $n -le 5; $n++) {
+              gh release upload $tag $path -R $env:BACKUP_REPO --clobber | Out-Null
+              if ($LASTEXITCODE -eq 0) { return $true }
+              Start-Sleep 15
+            }
+            return $false
+          }
+
+          $up = $true
+          foreach ($f in Get-ChildItem $work -Filter 'srv.7z.*' | Sort-Object Name) {
+            if (-not (Send-File $f.FullName)) { Write-Host "upload failed: $($f.Name)"; $up = $false; break }
+          }
+          if ($up) { $up = Send-File (Join-Path $work 'SHA256SUMS') }
+          if (-not $up) { throw 'Backup upload FAILED. Older backups are kept.' }
+          Write-Host "Backup $tag saved"
+
+          # Keep the newest two backups
+          $all = @(gh release list -R $env:BACKUP_REPO --limit 100 --json tagName -q '.[].tagName' | Where-Object { $_ -like 'srv-*' } | Sort-Object -Descending)
+          foreach ($old in ($all | Select-Object -Skip 2)) {
+            gh release delete $old -R $env:BACKUP_REPO --cleanup-tag -y | Out-Null
+          }
+          Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
+          $global:LASTEXITCODE = 0
+
+      - name: Start the next run
+        if: ${{ !cancelled() && steps.backup.outputs.attempted == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run "$env:GITHUB_WORKFLOW" -R "$env:GITHUB_REPOSITORY"
